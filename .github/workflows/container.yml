@@ -13,7 +13,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Validate Compose configuration
         shell: bash
@@ -116,4 +116,4 @@ jobs:
             --header 'Host: inbox.example.test' \
             http://127.0.0.1:4193/ -o "$workdir/landing.html"
           grep -Fq 'href="/auth/login"' "$workdir/landing.html"
-          echo "Landing page responded with the expected Passkey login link."
+          echo "Landing page responded with the expected login link."
