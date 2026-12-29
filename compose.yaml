@@ -1,0 +1,38 @@
+name: dropfetch
+
+services:
+  dropfetch:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: dropfetch:local
+    init: true
+    restart: unless-stopped
+    # The app binds 127.0.0.1 and expects a reverse proxy on the same host.
+    # Host networking lets that proxy reach 127.0.0.1:4193 inside the host.
+    # Do not add "ports:" here; port mapping is not used with host networking.
+    network_mode: host
+    user: "${DROPFETCH_UID:-1000}:${DROPFETCH_GID:-1000}"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp
+    env_file:
+      - .env
+    environment:
+      # These must match the bind targets. Keeping the app on loopback is part
+      # of the same-host reverse-proxy security model.
+      DATA_DIR: /var/lib/dropfetch
+      INBOX_DIR: /srv/dropfetch
+      LISTEN_HOST: 127.0.0.1
+    volumes:
+      - ./data/db:/var/lib/dropfetch
+      - ./data/inbox:/srv/dropfetch
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

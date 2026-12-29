@@ -53,29 +53,73 @@ export class AttemptLimiter {
     this.entries = new Map();
   }
 
-  check(key, now = Date.now()) {
-    const entry = this.entries.get(key);
-    if (!entry) return { allowed: true };
-    if (entry.lockedUntil > now) return { allowed: false, retryAfter: entry.lockedUntil - now };
-    if (entry.firstAt + this.windowMs <= now) {
-      this.entries.delete(key);
-      return { allowed: true };
-    }
-    return { allowed: true };
-  }
-
-  fail(key, now = Date.now()) {
+  begin(key, now = Date.now()) {
     let entry = this.entries.get(key);
-    if (!entry || entry.firstAt + this.windowMs <= now) {
-      entry = { firstAt: now, failures: 0, lockedUntil: 0 };
+    if (entry) {
+      if (entry.lockedUntil > now) {
+        return { allowed: false, retryAfter: entry.lockedUntil - now, attempt: null };
+      }
+      if (entry.firstAt !== null && entry.firstAt + this.windowMs <= now) {
+        this.entries.delete(key);
+        entry = null;
+      } else if (entry.failures >= this.maxFailures) {
+        // The lock elapsed: give back one failure slot for a single probe.
+        // If the probe fails it consumes the slot and locks again immediately.
+        entry.lockedUntil = 0;
+        entry.failures = Math.max(0, this.maxFailures - 1);
+      }
     }
-    entry.failures += 1;
-    if (entry.failures >= this.maxFailures) entry.lockedUntil = now + this.lockMs;
-    this.entries.set(key, entry);
-  }
+    if (!entry) {
+      entry = { firstAt: null, failures: 0, lockedUntil: 0, inFlight: 0 };
+      this.entries.set(key, entry);
+    }
+    if (entry.failures + entry.inFlight >= this.maxFailures) {
+      return { allowed: false, retryAfter: 1000, attempt: null };
+    }
+    entry.inFlight += 1;
+    const reserved = entry;
+    let settled = false;
+    const isCurrent = () => this.entries.get(key) === reserved;
 
-  success(key) {
-    this.entries.delete(key);
+    return {
+      allowed: true,
+      attempt: {
+        fail: (failedAt = Date.now()) => {
+          if (settled) return;
+          settled = true;
+          reserved.inFlight -= 1;
+          if (!isCurrent()) return;
+          if (reserved.firstAt !== null && reserved.firstAt + this.windowMs <= failedAt) {
+            const next = {
+              firstAt: failedAt, failures: 1, lockedUntil: 0, inFlight: 0,
+            };
+            if (next.failures >= this.maxFailures) next.lockedUntil = failedAt + this.lockMs;
+            this.entries.set(key, next);
+            return;
+          }
+          if (reserved.firstAt === null) reserved.firstAt = failedAt;
+          reserved.failures += 1;
+          if (reserved.failures >= this.maxFailures) {
+            reserved.lockedUntil = failedAt + this.lockMs;
+          }
+        },
+        success: () => {
+          if (settled) return;
+          settled = true;
+          reserved.inFlight -= 1;
+          if (isCurrent()) this.entries.delete(key);
+        },
+        release: () => {
+          if (settled) return;
+          settled = true;
+          reserved.inFlight -= 1;
+          if (!isCurrent()) return;
+          if (reserved.inFlight === 0 && reserved.failures === 0 && reserved.lockedUntil === 0) {
+            this.entries.delete(key);
+          }
+        },
+      },
+    };
   }
 
   clear(key) {

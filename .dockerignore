@@ -1,0 +1,15 @@
+.git
+.github
+.gitignore
+.nvmrc
+.env
+.env.*
+node_modules
+data
+test
+docs
+deploy
+*.md
+LICENSE
+SECURITY.md
+compose.yaml

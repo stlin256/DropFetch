@@ -186,18 +186,54 @@ export function contentDisposition(name) {
   return `attachment; filename="download.bin"; filename*=UTF-8''${encoded}`;
 }
 
+const BYTE_RANGE_PATTERN = /^bytes\s*=\s*(\d*)\s*-\s*(\d*)$/i;
+
+export function parseRange(header, size) {
+  if (typeof header !== 'string') return null;
+  const value = header.trim();
+  if (!value || value.includes(',')) return null;
+  const match = BYTE_RANGE_PATTERN.exec(value);
+  if (!match) return null;
+  const [, first, last] = match;
+  if (first === '' && last === '') return null;
+  if (first === '') {
+    const suffix = Number(last);
+    if (size <= 0 || suffix === 0) return { unsatisfiable: true };
+    return { start: Math.max(0, size - suffix), end: size - 1 };
+  }
+  const start = Number(first);
+  const end = last === '' ? size - 1 : Math.min(Number(last), size - 1);
+  if (size <= 0 || start >= size || end < start) return { unsatisfiable: true };
+  return { start, end };
+}
+
 export function streamDownload(response, request, filePath, name, size, { throttle = null } = {}) {
-  response.writeHead(200, {
+  const range = parseRange(request.headers.range, size);
+  const headers = {
     'Content-Type': 'application/octet-stream',
-    'Content-Length': size,
     'Content-Disposition': contentDisposition(name),
-    'Accept-Ranges': 'none',
-  });
-  if (request.method === 'HEAD') {
+    'Accept-Ranges': 'bytes',
+  };
+  let status = 200;
+  let length = size;
+  let streamOptions;
+  if (range?.unsatisfiable) {
+    status = 416;
+    length = 0;
+    headers['Content-Range'] = `bytes */${size}`;
+  } else if (range) {
+    status = 206;
+    length = range.end - range.start + 1;
+    headers['Content-Range'] = `bytes ${range.start}-${range.end}/${size}`;
+    streamOptions = { start: range.start, end: range.end };
+  }
+  headers['Content-Length'] = length;
+  response.writeHead(status, headers);
+  if (request.method === 'HEAD' || status === 416) {
     response.end();
     return;
   }
-  const stream = createReadStream(filePath);
+  const stream = createReadStream(filePath, streamOptions);
   const downstream = throttle
     ? stream.pipe(new Transform({
       transform(chunk, _encoding, callback) {

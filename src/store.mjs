@@ -14,7 +14,9 @@ function sameDigest(a, b) {
 
 const uploadColumns = `id, subject, name, mime_type AS mime, size, received_size AS received,
   status, sha256, rel_path AS relPath, folder_id AS folderId, trashed_at AS trashedAt,
-  trash_root_id AS trashRootId, created_at AS createdAt, updated_at AS updatedAt,
+  trash_root_id AS trashRootId, source_mtime AS sourceMtime,
+  prefix_sha256 AS prefixSha256, prefix_bytes AS prefixBytes,
+  created_at AS createdAt, updated_at AS updatedAt,
   completed_at AS completedAt`;
 
 export class Store {
@@ -22,7 +24,7 @@ export class Store {
     mkdirSync(config.dataDir, { recursive: true, mode: 0o700 });
     this.db = new DatabaseSync(`${config.dataDir}/inbox.sqlite`);
     this.db.exec('PRAGMA journal_mode = WAL');
-    this.db.exec('PRAGMA synchronous = NORMAL');
+    this.db.exec('PRAGMA synchronous = FULL');
     this.db.exec('PRAGMA busy_timeout = 5000');
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS flows (
@@ -54,6 +56,9 @@ export class Store {
         status TEXT NOT NULL CHECK (status IN ('uploading', 'complete')),
         sha256 TEXT,
         rel_path TEXT,
+        source_mtime INTEGER,
+        prefix_sha256 TEXT,
+        prefix_bytes INTEGER,
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL,
         completed_at INTEGER
@@ -88,11 +93,18 @@ export class Store {
         created_at INTEGER NOT NULL,
         expires_at INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      );
     `);
     const columns = new Set(this.db.prepare('PRAGMA table_info(uploads)').all().map(row => row.name));
     if (!columns.has('folder_id')) this.db.exec('ALTER TABLE uploads ADD COLUMN folder_id TEXT');
     if (!columns.has('trashed_at')) this.db.exec('ALTER TABLE uploads ADD COLUMN trashed_at INTEGER');
     if (!columns.has('trash_root_id')) this.db.exec('ALTER TABLE uploads ADD COLUMN trash_root_id TEXT');
+    if (!columns.has('source_mtime')) this.db.exec('ALTER TABLE uploads ADD COLUMN source_mtime INTEGER');
+    if (!columns.has('prefix_sha256')) this.db.exec('ALTER TABLE uploads ADD COLUMN prefix_sha256 TEXT');
+    if (!columns.has('prefix_bytes')) this.db.exec('ALTER TABLE uploads ADD COLUMN prefix_bytes INTEGER');
     const shareColumns = new Set(this.db.prepare('PRAGMA table_info(shares)').all().map(row => row.name));
     if (!shareColumns.has('download_limit')) {
       this.db.exec('ALTER TABLE shares ADD COLUMN download_limit INTEGER NOT NULL DEFAULT 0');
@@ -204,7 +216,11 @@ export class Store {
       FROM sessions WHERE expires_at > ? ORDER BY last_seen DESC`).all(now);
   }
 
-  reserveUpload({ id, subject, name, mimeType, size, folderId = null, now, maxFileCount, maxFileBytes, maxTotalBytes }) {
+  reserveUpload({
+    id, subject, name, mimeType, size, folderId = null, sourceMtime = null, prefixSha256 = null,
+    prefixBytes = null,
+    now, maxFileCount, maxFileBytes, maxTotalBytes,
+  }) {
     if (!Number.isInteger(size) || size < 0 || size > maxFileBytes) return { ok: false, reason: 'file_too_large' };
     this.db.exec('BEGIN IMMEDIATE');
     try {
@@ -226,9 +242,11 @@ export class Store {
         return { ok: false, reason };
       }
       this.db.prepare(`INSERT INTO uploads
-        (id, subject, name, mime_type, size, received_size, status, folder_id, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, 0, 'uploading', ?, ?, ?)`)
-        .run(id, subject, name, mimeType, size, folderId, now, now);
+        (id, subject, name, mime_type, size, received_size, status, folder_id,
+          source_mtime, prefix_sha256, prefix_bytes, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, 0, 'uploading', ?, ?, ?, ?, ?, ?)`)
+        .run(id, subject, name, mimeType, size, folderId, sourceMtime, prefixSha256, prefixBytes,
+          now, now);
       this.db.exec('COMMIT');
       return { ok: true };
     } catch (error) {
@@ -255,6 +273,19 @@ export class Store {
 
   deleteUpload(id) {
     return this.db.prepare('DELETE FROM uploads WHERE id = ?').run(id).changes === 1;
+  }
+
+  nextIndexRevision() {
+    const row = this.db.prepare(`INSERT INTO meta (key, value) VALUES ('index_revision', '1')
+      ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1
+      RETURNING value`).get();
+    return Number(row.value);
+  }
+
+  getShareResumeKey() {
+    this.db.prepare(`INSERT INTO meta (key, value) VALUES ('share_resume_key', ?)
+      ON CONFLICT(key) DO NOTHING`).run(randomToken(32));
+    return this.db.prepare(`SELECT value FROM meta WHERE key = 'share_resume_key'`).get().value;
   }
 
   usage(subject) {
@@ -287,8 +318,14 @@ export class Store {
 
   listPending(subject) {
     return this.db.prepare(`SELECT id, name, mime_type AS mime, size, received_size AS received,
-      folder_id AS folderId, created_at AS createdAt, updated_at AS updatedAt FROM uploads
+      folder_id AS folderId, source_mtime AS sourceMtime, prefix_sha256 AS prefixSha256,
+      prefix_bytes AS prefixBytes,
+      created_at AS createdAt, updated_at AS updatedAt FROM uploads
       WHERE subject = ? AND status = 'uploading' ORDER BY created_at DESC`).all(subject);
+  }
+
+  listAllUploads() {
+    return this.db.prepare(`SELECT ${uploadColumns} FROM uploads`).all();
   }
 
   partialsOlderThan(cutoff) {

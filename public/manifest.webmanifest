@@ -1,7 +1,7 @@
 {
   "name": "DropFetch",
   "short_name": "DropFetch",
-  "description": "通过 Passkey 登录，把文件投递到私有目录。",
+  "description": "登录后把文件投递到 Agent 可读取的私有目录。",
   "lang": "zh-CN",
   "start_url": "/",
   "scope": "/",

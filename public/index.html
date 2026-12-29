@@ -183,7 +183,7 @@
 
   <footer class="app-footer">
     <span>DropFetch · 仅限授权账户</span>
-    <span>HTTPS · Passkey via Pocket ID</span>
+    <span>HTTPS · OIDC</span>
   </footer>
 
   <dialog class="confirm-dialog" id="confirm-dialog" aria-labelledby="confirm-title">
@@ -271,7 +271,7 @@
         <label class="field-label" for="share-link">分享链接
           <input class="field-input" id="share-link" type="text" readonly autocomplete="off">
         </label>
-        <p class="form-hint">接收者打开链接后需要输入你刚设置的提取密码。有效期至 <span id="share-result-expiry"></span>。</p>
+        <p class="form-hint"><span id="share-result-access">接收者打开链接后需要输入你刚设置的提取密码。</span> 有效期至 <span id="share-result-expiry"></span>。</p>
         <div class="dialog-actions">
           <button class="ghost-button" id="share-copy" type="button">复制链接</button>
           <button class="button primary" id="share-done" type="button">完成</button>

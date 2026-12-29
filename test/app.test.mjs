@@ -1,10 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import {
+  chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync,
+} from 'node:fs';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { configuration } from '../src/config.mjs';
 import { createApplication } from '../src/app.mjs';
 import { sanitizeName, sanitizeMime } from '../src/inbox.mjs';
@@ -92,11 +94,18 @@ function call(app, {
   });
 }
 
-async function createUpload(app, cookie, { name = 'hello.txt', size = 11, type = 'text/plain', folderId = null } = {}) {
+async function createUpload(app, cookie, {
+  name = 'hello.txt', size = 11, type = 'text/plain', folderId = null,
+  sourceMtime, prefixSha256, prefixBytes,
+} = {}) {
+  const body = { name, size, type, folderId };
+  if (sourceMtime !== undefined) body.sourceMtime = sourceMtime;
+  if (prefixSha256 !== undefined) body.prefixSha256 = prefixSha256;
+  if (prefixBytes !== undefined) body.prefixBytes = prefixBytes;
   return call(app, {
     method: 'POST', path: '/api/uploads', cookie, origin: ORIGIN,
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ name, size, type, folderId }),
+    body: JSON.stringify(body),
   });
 }
 
@@ -303,6 +312,23 @@ test('landing page, auth boundary, host checks and CSRF', async t => {
   const asset = await call(app, { path: '/assets/app.js' });
   assert.equal(asset.status, 200);
   assert.match(String(asset.headers['content-type']), /javascript/);
+});
+
+test('OIDC issuers may include a path but must remain clean HTTPS URLs', () => {
+  const root = join(tmpdir(), 'dropfetch-config-test');
+  const config = configuration({
+    ...envFor(root),
+    OIDC_ISSUER: 'https://auth.test/realms/dropfetch',
+  });
+  assert.equal(config.issuer.pathname, '/realms/dropfetch');
+  assert.throws(
+    () => configuration({ ...envFor(root), PUBLIC_URL: 'https://inbox.test/path' }),
+    /HTTPS origin without a path/,
+  );
+  assert.throws(
+    () => configuration({ ...envFor(root), OIDC_ISSUER: 'https://auth.test/realms?tenant=1' }),
+    /without credentials, query, or fragment/,
+  );
 });
 
 test('trash directory is forced to 0700 during initialization', async t => {
@@ -540,6 +566,133 @@ test('incomplete uploads survive a service restart', async t => {
   const completed = await completeUpload(app, cookie, id);
   assert.equal(completed.status, 200);
   assert.equal(completed.json.file.sha256, hash(payload));
+});
+
+test('upload reservations persist source identity for resume validation', async t => {
+  const { app } = await startApp(t);
+  const cookie = sessionCookie(app);
+  const payload = Buffer.from('resume identity');
+  const sourceMtime = 1_735_000_000_123;
+  const prefixBytes = 5;
+  const prefix = hash(payload.subarray(0, prefixBytes));
+
+  const created = await createUpload(app, cookie, {
+    name: 'identity.txt', size: payload.length, type: 'text/plain',
+    sourceMtime, prefixSha256: prefix, prefixBytes,
+  });
+  assert.equal(created.status, 201, created.text);
+  assert.equal(created.json.sourceMtime, sourceMtime);
+  assert.equal(created.json.prefixSha256, prefix);
+  assert.equal(created.json.prefixBytes, prefixBytes);
+  const id = created.json.id;
+
+  const info = await call(app, { path: `/api/uploads/${id}`, cookie });
+  assert.equal(info.status, 200);
+  assert.equal(info.json.sourceMtime, sourceMtime);
+  assert.equal(info.json.prefixSha256, prefix);
+  assert.equal(info.json.prefixBytes, prefixBytes);
+
+  const chunk = await putChunk(app, cookie, id, 0, payload.subarray(0, 5));
+  assert.equal(chunk.status, 200);
+  const state = await call(app, { path: '/api/state', cookie });
+  assert.equal(state.json.pending[0].sourceMtime, sourceMtime);
+  assert.equal(state.json.pending[0].prefixSha256, prefix);
+  assert.equal(state.json.pending[0].prefixBytes, prefixBytes);
+  const row = app.store.db.prepare(
+    'SELECT source_mtime, prefix_sha256, prefix_bytes FROM uploads WHERE id = ?',
+  ).get(id);
+  assert.equal(row.source_mtime, sourceMtime);
+  assert.equal(row.prefix_sha256, prefix);
+  assert.equal(row.prefix_bytes, prefixBytes);
+
+  const badMtime = await createUpload(app, cookie, { name: 'bad-mtime.txt', size: 1, sourceMtime: -1 });
+  assert.equal(badMtime.status, 400);
+  assert.equal(badMtime.json.error.code, 'invalid_source');
+  const badHash = await createUpload(app, cookie, {
+    name: 'bad-hash.txt', size: 1, prefixSha256: 'not-a-hash',
+  });
+  assert.equal(badHash.status, 400);
+  assert.equal(badHash.json.error.code, 'invalid_source');
+  const badType = await createUpload(app, cookie, {
+    name: 'bad-type.txt', size: 1, sourceMtime: 'yesterday',
+  });
+  assert.equal(badType.status, 400);
+  assert.equal(badType.json.error.code, 'invalid_source');
+  const badPrefixBytes = await createUpload(app, cookie, {
+    name: 'bad-prefix.txt', size: 1, prefixBytes: 2,
+  });
+  assert.equal(badPrefixBytes.status, 400);
+  assert.equal(badPrefixBytes.json.error.code, 'invalid_source');
+  const negativePrefixBytes = await createUpload(app, cookie, {
+    name: 'bad-prefix.txt', size: 1, prefixBytes: -1,
+  });
+  assert.equal(negativePrefixBytes.status, 400);
+  assert.equal(negativePrefixBytes.json.error.code, 'invalid_source');
+});
+
+test('startup reconciliation repairs orphaned parts and mislocated files', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'dropfetch-reconcile-'));
+  const config = configuration(envFor(root));
+  let app;
+  t.after(async () => {
+    if (app) await app.close();
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  app = await boot(config);
+  const cookie = sessionCookie(app);
+  const live = await uploadFile(app, cookie, {
+    name: 'live.txt', data: Buffer.from('live file'), type: 'text/plain',
+  });
+  const trashed = await uploadFile(app, cookie, {
+    name: 'trashed.txt', data: Buffer.from('trashed file'), type: 'text/plain',
+  });
+  const pendingPayload = Buffer.from('still pending');
+  const pending = await createUpload(app, cookie, { name: 'pending.bin', size: pendingPayload.length });
+  assert.equal(pending.status, 201, pending.text);
+  const pendingId = pending.json.id;
+  const pendingChunk = await putChunk(app, cookie, pendingId, 0, pendingPayload.subarray(0, 4));
+  assert.equal(pendingChunk.status, 200);
+  const trashedResult = await call(app, {
+    method: 'DELETE', path: `/api/files/${trashed.id}`, cookie, origin: ORIGIN,
+  });
+  assert.equal(trashedResult.status, 204);
+  const liveRel = app.store.db.prepare('SELECT rel_path FROM uploads WHERE id = ?').get(live.id).rel_path;
+  const trashedRel = app.store.db.prepare('SELECT rel_path FROM uploads WHERE id = ?').get(trashed.id).rel_path;
+  const resumeKeyBefore = app.store.getShareResumeKey();
+
+  await app.close();
+  app = null;
+
+  // Crash windows: the filesystem has moved on, while SQLite still has the old state.
+  renameSync(
+    join(config.inboxDir, liveRel),
+    join(config.trashDir, basename(liveRel)),
+  );
+  renameSync(
+    join(config.trashDir, basename(trashedRel)),
+    join(config.inboxDir, trashedRel),
+  );
+  rmSync(join(config.incomingDir, `${pendingId}.part`));
+  writeFileSync(join(config.incomingDir, 'orphan.part'), 'orphan');
+
+  app = await boot(config);
+  assert.equal(app.store.getShareResumeKey(), resumeKeyBefore);
+
+  const state = await call(app, { path: '/api/state', cookie });
+  assert.equal(state.status, 200);
+  assert.equal(state.json.pending.length, 0);
+  assert.equal(existsSync(join(config.incomingDir, 'orphan.part')), false);
+  const rootList = await call(app, { path: '/api/fs', cookie });
+  assert.equal(rootList.status, 200);
+  assert.deepEqual(rootList.json.files.map(file => file.name), ['live.txt']);
+  const trashList = await call(app, { path: '/api/trash', cookie });
+  assert.equal(trashList.status, 200);
+  assert.deepEqual(trashList.json.items.map(item => item.name), ['trashed.txt']);
+  const download = await call(app, { path: `/api/files/${live.id}/download`, cookie });
+  assert.equal(download.status, 200);
+  assert.equal(download.raw.toString(), 'live file');
+  assert.equal(existsSync(join(config.trashDir, basename(trashedRel))), true);
 });
 
 test('quota, count limit and chunk length are enforced', async t => {
@@ -836,6 +989,16 @@ test('virtual folders support hierarchy, moves, scoping and INDEX metadata', asy
   assert.equal(index.folders.find(folder => folder.id === betaAlpha.json.folder.id).path, 'Beta/Alpha');
   assert.equal(index.files.find(file => file.id === nested.id).folderPath, 'Beta/Reports');
   assert.equal(index.files.find(file => file.id === rootFile.id).folderPath, 'Beta/Reports');
+  assert.equal(index.schemaVersion, 1);
+  assert.equal(Number.isSafeInteger(index.revision), true);
+  const indexedRootFile = index.files.find(file => file.id === rootFile.id);
+  assert.equal(indexedRootFile.relPath.startsWith('files/'), true);
+  assert.equal(indexedRootFile.path, join(config.inboxDir, indexedRootFile.relPath));
+  const revisionBefore = index.revision;
+  const revisionFolder = await createFolder(app, cookieA, 'Revision Trigger');
+  assert.equal(revisionFolder.status, 201, revisionFolder.text);
+  const nextIndex = JSON.parse(readFileSync(join(config.inboxDir, 'INDEX.json'), 'utf8'));
+  assert.equal(nextIndex.revision, revisionBefore + 1);
 
   const foreignBrowse = await call(app, { path: `/api/fs?folder=${alphaFolder.id}`, cookie: cookieB });
   assert.equal(foreignBrowse.status, 404);
@@ -1441,6 +1604,108 @@ test('file shares are scope-bound, expire, and are revoked when the file is tras
   assert.equal(pageAfterTrash.status, 404);
   const downloadAfterTrash = await call(app, { path: `/s/${token}/file/${file.id}`, cookie: grantCookie });
   assert.equal(downloadAfterTrash.status, 404);
+});
+
+test('downloads support byte ranges without charging extra share credits for continuations', async t => {
+  const { app } = await startApp(t);
+  const cookie = sessionCookie(app);
+  const payload = Buffer.from('0123456789abcdef');
+  const file = await uploadFile(app, cookie, {
+    name: 'range.txt', data: payload, type: 'text/plain',
+  });
+
+  const full = await call(app, { path: `/api/files/${file.id}/download`, cookie });
+  assert.equal(full.status, 200);
+  assert.equal(full.headers['accept-ranges'], 'bytes');
+  assert.equal(full.headers['content-length'], String(payload.length));
+  assert.deepEqual(full.raw, payload);
+
+  const partial = await call(app, {
+    path: `/api/files/${file.id}/download`, cookie, headers: { Range: 'bytes=2-5' },
+  });
+  assert.equal(partial.status, 206);
+  assert.equal(partial.headers['content-range'], `bytes 2-5/${payload.length}`);
+  assert.equal(partial.headers['content-length'], '4');
+  assert.equal(partial.raw.toString(), '2345');
+
+  const headRange = await call(app, {
+    method: 'HEAD', path: `/api/files/${file.id}/download`, cookie, headers: { Range: 'bytes=2-5' },
+  });
+  assert.equal(headRange.status, 206);
+  assert.equal(headRange.raw.length, 0);
+  const unsatisfiable = await call(app, {
+    path: `/api/files/${file.id}/download`, cookie, headers: { Range: 'bytes=99-' },
+  });
+  assert.equal(unsatisfiable.status, 416);
+  assert.equal(unsatisfiable.headers['content-range'], `bytes */${payload.length}`);
+
+  const share = await createShare(app, cookie, {
+    targetType: 'file', targetId: file.id, passwordEnabled: false, downloadLimit: 1,
+  });
+  assert.equal(share.status, 201, share.text);
+  const token = shareTokenFromUrl(share.json.url);
+  const first = await call(app, {
+    path: `/s/${token}/file/${file.id}`, headers: { Range: 'bytes=0-3' },
+  });
+  assert.equal(first.status, 206);
+  assert.equal(first.raw.toString(), '0123');
+  const resumeCookie = findCookie(first, 'inbox_share_resume');
+  assert.ok(resumeCookie, 'a counted range download should issue a resume grant');
+  const resumeHeader = responseSetCookies(first)
+    .find(value => value.startsWith('inbox_share_resume='));
+  assert.match(resumeHeader, new RegExp(`Path=/s/${token}/file/${file.id}(?:;|$)`));
+  const continuation = await call(app, {
+    path: `/s/${token}/file/${file.id}`,
+    headers: { Range: 'bytes=4-', Cookie: resumeCookie },
+  });
+  assert.equal(continuation.status, 206);
+  assert.equal(continuation.raw.toString(), '456789abcdef');
+  const bypass = await call(app, {
+    path: `/s/${token}/file/${file.id}`, headers: { Range: 'bytes=-999999999' },
+  });
+  assert.equal(bypass.status, 403);
+  const exhausted = await call(app, { path: `/s/${token}/file/${file.id}` });
+  assert.equal(exhausted.status, 403);
+  const listed = await call(app, { path: '/api/shares', cookie });
+  const shareRow = listed.json.shares.find(item => item.id === share.json.share.id);
+  assert.equal(shareRow.downloadCount, 1);
+
+  const suffixShare = await createShare(app, cookie, {
+    targetType: 'file', targetId: file.id, passwordEnabled: false, downloadLimit: 1,
+  });
+  assert.equal(suffixShare.status, 201, suffixShare.text);
+  const suffixToken = shareTokenFromUrl(suffixShare.json.url);
+  const suffixFirst = await call(app, {
+    path: `/s/${suffixToken}/file/${file.id}`, headers: { Range: 'bytes=-999999999' },
+  });
+  assert.equal(suffixFirst.status, 206);
+  assert.deepEqual(suffixFirst.raw, payload);
+  const suffixAgain = await call(app, {
+    path: `/s/${suffixToken}/file/${file.id}`, headers: { Range: 'bytes=-999999999' },
+  });
+  assert.equal(suffixAgain.status, 403);
+
+  const grantShare = await createShare(app, cookie, {
+    targetType: 'file', targetId: file.id, passwordEnabled: false, downloadLimit: 2,
+  });
+  assert.equal(grantShare.status, 201, grantShare.text);
+  const grantToken = shareTokenFromUrl(grantShare.json.url);
+  const initialGrant = await call(app, {
+    path: `/s/${grantToken}/file/${file.id}`, headers: { Range: 'bytes=0-0' },
+  });
+  assert.equal(initialGrant.status, 206);
+  const grantCookie = findCookie(initialGrant, 'inbox_share_resume');
+  assert.ok(grantCookie);
+  const tamperedGrant = grantCookie.replace(/.$/, char => (char === 'a' ? 'b' : 'a'));
+  const forged = await call(app, {
+    path: `/s/${grantToken}/file/${file.id}`,
+    headers: { Range: 'bytes=1-', Cookie: tamperedGrant },
+  });
+  assert.equal(forged.status, 206);
+  assert.equal(forged.raw.toString(), '123456789abcdef');
+  const sharesAfterForged = await call(app, { path: '/api/shares', cookie });
+  const grantRow = sharesAfterForged.json.shares.find(item => item.id === grantShare.json.share.id);
+  assert.equal(grantRow.downloadCount, 2);
 });
 
 test('share downloads are throttled and password attempts are limited', async t => {

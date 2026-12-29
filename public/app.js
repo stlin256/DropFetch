@@ -88,6 +88,7 @@
     shareSubmit: document.getElementById('share-submit'),
     shareResult: document.getElementById('share-result'),
     shareLink: document.getElementById('share-link'),
+    shareResultAccess: document.getElementById('share-result-access'),
     shareResultExpiry: document.getElementById('share-result-expiry'),
     shareCopy: document.getElementById('share-copy'),
     shareDone: document.getElementById('share-done'),
@@ -361,7 +362,7 @@
     for (const dialog of [ui.confirmDialog, ui.editDialog, ui.shareDialog]) {
       if (dialog?.open) dialog.close();
     }
-    showBanner('登录已过期，请重新使用 Passkey 登录。');
+    showBanner('登录已过期，请重新登录。');
     showToast('登录已过期，正在返回入口…', { kind: 'error', duration: 6000 });
     window.setTimeout(() => window.location.assign('/'), 1600);
   }
@@ -1075,6 +1076,65 @@
     }
   }
 
+  function safeSourceMtime(value) {
+    return Number.isSafeInteger(value) && value >= 0 ? value : null;
+  }
+
+  function sourceMtimeOf(file) {
+    return safeSourceMtime(file?.lastModified);
+  }
+
+  function hasSha256Digest() {
+    try {
+      return typeof globalThis.crypto?.subtle?.digest === 'function';
+    } catch {
+      return false;
+    }
+  }
+
+  async function prefixSha256Of(file, length) {
+    try {
+      if (!hasSha256Digest()) return null;
+      const bytes = Math.max(0, Math.min(Math.floor(Number(length) || 0), file.size));
+      const buffer = bytes === 0 ? new ArrayBuffer(0) : await file.slice(0, bytes).arrayBuffer();
+      const digest = await globalThis.crypto.subtle.digest('SHA-256', buffer);
+      const hex = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
+      return /^[a-f0-9]{64}$/.test(hex) ? hex : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function taskIdentity(task) {
+    if (!task.identityPromise) {
+      task.identityPromise = (async () => {
+        const prefixBytes = Math.min(task.file.size, task.chunkBytes);
+        let prefixSha256 = null;
+        try {
+          prefixSha256 = await prefixSha256Of(task.file, prefixBytes);
+        } catch {
+          prefixSha256 = null;
+        }
+        return { sourceMtime: sourceMtimeOf(task.file), prefixSha256, prefixBytes };
+      })();
+    }
+    return task.identityPromise;
+  }
+
+  async function resumeIdentityDrift(info, file) {
+    const localMtime = sourceMtimeOf(file);
+    const serverMtime = safeSourceMtime(info.sourceMtime);
+    if (serverMtime !== null && localMtime !== null && serverMtime !== localMtime) return 'mtime';
+    if (typeof info.prefixSha256 === 'string' && info.prefixSha256 && hasSha256Digest()) {
+      const prefixBytes = Number.isSafeInteger(info.prefixBytes) && info.prefixBytes >= 0
+        ? Math.min(info.prefixBytes, file.size)
+        : Math.min(file.size, info.chunkBytes);
+      const prefixSha256 = await prefixSha256Of(file, prefixBytes);
+      if (prefixSha256 !== null && prefixSha256 !== info.prefixSha256) return 'content';
+    }
+    return null;
+  }
+
   async function runTask(task) {
     try {
       if (task.canceled) throw new UploadCanceled();
@@ -1083,9 +1143,19 @@
       if (!task.id) {
         task.status = 'creating';
         renderUploads();
+        const identity = await taskIdentity(task);
+        if (task.canceled) throw new UploadCanceled();
         const created = await apiJson('/api/uploads', {
           method: 'POST',
-          body: { name: task.name, size: task.size, type: task.mime, folderId: task.folderId ?? null },
+          body: {
+            name: task.name,
+            size: task.size,
+            type: task.mime,
+            folderId: task.folderId ?? null,
+            sourceMtime: identity.sourceMtime,
+            prefixSha256: identity.prefixSha256,
+            prefixBytes: identity.prefixBytes,
+          },
         });
         if (task.canceled) {
           task.id = created.id;
@@ -1280,6 +1350,7 @@
       canceled: false,
       running: false,
       needRefresh: false,
+      identityPromise: null,
       removeTimer: null,
       completedFile: null,
     };
@@ -1409,6 +1480,15 @@
     }
     if (file.size !== info.size) {
       showToast('文件大小与未完成的上传不一致。', { kind: 'error' });
+      return;
+    }
+    const drift = await resumeIdentityDrift(info, file);
+    if (drift === 'mtime') {
+      showToast('文件修改时间已变化，无法续传。请取消这条未完成记录后重新上传。', { kind: 'error', duration: 6000 });
+      return;
+    }
+    if (drift) {
+      showToast('文件内容已变化，无法续传。请取消这条未完成记录后重新上传。', { kind: 'error', duration: 6000 });
       return;
     }
     const task = makeTask(file, {
@@ -1747,6 +1827,9 @@
       });
       state.shareUrl = result.url;
       ui.shareLink.value = result.url;
+      ui.shareResultAccess.textContent = passwordEnabled
+        ? '接收者打开链接后需要输入你刚设置的提取密码。'
+        : '接收者打开链接后可直接访问。';
       ui.shareResultExpiry.textContent = formatDateTime(result.share.expiresAt);
       ui.sharePassword.value = '';
       ui.sharePasswordConfirm.value = '';

@@ -1,0 +1,119 @@
+name: container
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  container:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate Compose configuration
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -e .env ]; then
+            echo "A .env file is already present in the checkout; refusing to overwrite it." >&2
+            exit 1
+          fi
+          cleanup() {
+            rm -f .env
+          }
+          trap cleanup EXIT
+          cp deploy/dropfetch.env.example .env
+          docker compose config --quiet
+
+      - name: Build image
+        run: docker build --tag dropfetch:ci .
+
+      - name: Smoke test container
+        shell: bash
+        run: |
+          set -euo pipefail
+          workdir="$(mktemp -d)"
+          ready=0
+          health=""
+          cleanup() {
+            status=$?
+            if [ "$status" -ne 0 ]; then
+              echo "::group::Container logs"
+              docker logs dropfetch-ci 2>&1 || true
+              echo "::endgroup::"
+            fi
+            docker rm -f dropfetch-ci >/dev/null 2>&1 || true
+            # The container runs as UID 1000 and creates private mode-0700
+            # directories, so remove this throwaway tree with host root when
+            # available. Fall back gracefully on a runner without passwordless
+            # sudo; the temporary directory is still discarded with the VM.
+            sudo -n rm -rf "$workdir" 2>/dev/null || rm -rf "$workdir" || true
+            exit "$status"
+          }
+          trap cleanup EXIT
+
+          # The runner-owned mktemp directory is mode 0700 by default. The image
+          # runs as UID 1000, so make only this throwaway tree traversable and
+          # the two data directories writable for the smoke test.
+          chmod 0755 "$workdir"
+          install -d -m 0777 "$workdir/data" "$workdir/inbox"
+
+          docker run --detach --name dropfetch-ci \
+            --network host \
+            --read-only --tmpfs /tmp \
+            --cap-drop ALL \
+            --security-opt no-new-privileges:true \
+            --health-interval=5s --health-timeout=3s --health-start-period=5s --health-retries=3 \
+            --mount "type=bind,source=$workdir/data,target=/var/lib/dropfetch" \
+            --mount "type=bind,source=$workdir/inbox,target=/srv/dropfetch" \
+            --env PUBLIC_URL=https://inbox.example.test \
+            --env OIDC_ISSUER=https://oidc.example.test \
+            --env OIDC_CLIENT_ID=ci-client \
+            --env OIDC_CLIENT_SECRET=ci-secret \
+            --env ALLOWED_SUBJECTS=ci-subject \
+            --env DATA_DIR=/var/lib/dropfetch \
+            --env INBOX_DIR=/srv/dropfetch \
+            --env LISTEN_HOST=127.0.0.1 \
+            --env LISTEN_PORT=4193 \
+            dropfetch:ci
+
+          for attempt in $(seq 1 30); do
+            if curl --fail --silent --max-time 2 \
+              --header 'Host: inbox.example.test' \
+              http://127.0.0.1:4193/healthz > "$workdir/healthz.json" 2>/dev/null; then
+              ready=1
+              break
+            fi
+            sleep 1
+          done
+          if [ "$ready" -ne 1 ]; then
+            echo "DropFetch did not answer /healthz on 127.0.0.1:4193." >&2
+            exit 1
+          fi
+          cat "$workdir/healthz.json"
+
+          # Wait for the image's own HEALTHCHECK so a broken Host header in the
+          # Dockerfile is caught here, not only by the direct curl above.
+          for attempt in $(seq 1 30); do
+            health="$(docker inspect --format '{{.State.Health.Status}}' dropfetch-ci)"
+            if [ "$health" = "healthy" ]; then
+              break
+            fi
+            sleep 1
+          done
+          if [ "$health" != "healthy" ]; then
+            echo "Container health status is '$health', expected 'healthy'." >&2
+            exit 1
+          fi
+
+          # Without a session, / is the landing page that carries the login entry.
+          curl --fail --silent --show-error --max-time 5 \
+            --header 'Host: inbox.example.test' \
+            http://127.0.0.1:4193/ -o "$workdir/landing.html"
+          grep -Fq 'href="/auth/login"' "$workdir/landing.html"
+          echo "Landing page responded with the expected Passkey login link."

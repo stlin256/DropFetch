@@ -1,5 +1,5 @@
 import http from 'node:http';
-import { timingSafeEqual } from 'node:crypto';
+import { createHmac, timingSafeEqual } from 'node:crypto';
 import { Readable } from 'node:stream';
 import { readFile } from 'node:fs/promises';
 import * as oidc from 'openid-client';
@@ -9,6 +9,7 @@ import { HttpError, errorBody } from './errors.mjs';
 import {
   SESSION_COOKIE, FLOW_COOKIE, applySecurityHeaders, cookies, cookie, requestURL, originOK,
   json, text, html, redirect, errorPage, readJson, readForm, escapeHtml, drain, streamDownload,
+  parseRange,
 } from './http.mjs';
 import {
   AttemptLimiter, ShareThrottle, ShareConcurrency, hashSharePassword, verifySharePassword,
@@ -29,6 +30,8 @@ const SHARE_TOKEN = '([A-Za-z0-9_-]{24,128})';
 const SHARE_PAGE = new RegExp(`^/s/${SHARE_TOKEN}$`);
 const SHARE_UNLOCK = new RegExp(`^/s/${SHARE_TOKEN}/unlock$`);
 const SHARE_FILE = new RegExp(`^/s/${SHARE_TOKEN}/file/${ID_PATH}$`);
+const SHARE_RESUME_COOKIE = 'inbox_share_resume';
+const SHARE_RESUME_TTL = 12 * 3600_000;
 
 function sameSecret(a, b) {
   if (typeof a !== 'string' || typeof b !== 'string' || !a || a.length !== b.length) return false;
@@ -194,6 +197,32 @@ export async function createApplication(config) {
   const shareAttempts = new AttemptLimiter();
   const shareThrottles = new Map();
   const shareConcurrency = new ShareConcurrency(4);
+  const shareResumeKey = store.getShareResumeKey();
+
+  // A resume grant lets an already-counted download continue with byte ranges.
+  // It is scoped to one share and file; the download cap is a usage guardrail.
+  function issueShareResumeGrant(shareId, fileId, now) {
+    const expiresAt = now + SHARE_RESUME_TTL;
+    const payload = Buffer.from(`${shareId}:${fileId}:${expiresAt}`, 'utf8').toString('base64url');
+    const signature = createHmac('sha256', shareResumeKey).update(payload).digest('base64url');
+    return { value: `${payload}.${signature}`, expiresAt };
+  }
+
+  function hasShareResumeGrant(request, shareId, fileId, now) {
+    const value = cookies(request)[SHARE_RESUME_COOKIE];
+    if (typeof value !== 'string') return false;
+    const separator = value.indexOf('.');
+    if (separator <= 0 || separator === value.length - 1) return false;
+    const payload = value.slice(0, separator);
+    const signature = value.slice(separator + 1);
+    const expected = createHmac('sha256', shareResumeKey).update(payload).digest('base64url');
+    if (!sameSecret(signature, expected)) return false;
+    const [grantShareId, grantFileId, rawExpiry] = Buffer.from(payload, 'base64url')
+      .toString('utf8').split(':');
+    if (grantShareId !== shareId || grantFileId !== fileId) return false;
+    const expiresAt = Number(rawExpiry);
+    return Number.isSafeInteger(expiresAt) && expiresAt > now;
+  }
 
   function throttleForShare(share) {
     if (!share.rateLimitBytes) return null;
@@ -255,7 +284,7 @@ export async function createApplication(config) {
     }
     if (url.searchParams.has('error')) {
       event('login_provider_error');
-      errorPage(response, 401, '登录没有完成', 'Passkey 登录没有完成，请重试。', '/auth/login');
+      errorPage(response, 401, '登录没有完成', '登录没有完成，请重试。', '/auth/login');
       return;
     }
     let tokens;
@@ -488,14 +517,6 @@ export async function createApplication(config) {
       });
       return;
     }
-    const allowance = shareAttempts.check(share.id, now);
-    if (!allowance.allowed) {
-      response.setHeader('Retry-After', String(Math.max(1, Math.ceil(allowance.retryAfter / 1000))));
-      renderSharePassword(request, response, token, {
-        status: 429, error: '密码尝试次数过多，请稍后再试。', rotate: true,
-      });
-      return;
-    }
     let form;
     try {
       form = await readForm(request, 4096);
@@ -512,27 +533,45 @@ export async function createApplication(config) {
       });
       return;
     }
-    const password = form.get('password');
-    if (typeof password !== 'string' || !(await verifySharePassword(password, share.passwordHash))) {
-      shareAttempts.fail(share.id, now);
+    const reservation = shareAttempts.begin(share.id, Date.now());
+    if (!reservation.allowed) {
+      response.setHeader('Retry-After', String(Math.max(1, Math.ceil(reservation.retryAfter / 1000))));
       renderSharePassword(request, response, token, {
-        status: 401, error: '密码不正确。', rotate: true,
+        status: 429, error: '密码尝试次数过多，请稍后再试。', rotate: true,
       });
       return;
     }
-    shareAttempts.success(share.id);
-    let grant;
+    let settled = false;
+    const settle = action => {
+      if (settled) return;
+      settled = true;
+      action();
+    };
     try {
-      grant = inbox.createShareGrant(share, Date.now());
-    } catch {
-      errorPage(response, 410, '分享已过期', '这个分享链接已经过期。');
-      return;
+      const password = form.get('password');
+      if (typeof password !== 'string' || !(await verifySharePassword(password, share.passwordHash))) {
+        settle(() => reservation.attempt.fail(Date.now()));
+        renderSharePassword(request, response, token, {
+          status: 401, error: '密码不正确。', rotate: true,
+        });
+        return;
+      }
+      settle(() => reservation.attempt.success());
+      let grant;
+      try {
+        grant = inbox.createShareGrant(share, Date.now());
+      } catch {
+        errorPage(response, 410, '分享已过期', '这个分享链接已经过期。');
+        return;
+      }
+      response.setHeader('Set-Cookie', [
+        cookie('inbox_share_csrf', '', 0, `/s/${token}`),
+        cookie('inbox_share_grant', grant.token, grant.expiresAt - Date.now(), `/s/${token}`),
+      ]);
+      redirect(response, `/s/${encodeURIComponent(token)}`);
+    } finally {
+      if (!settled) reservation.attempt.release();
     }
-    response.setHeader('Set-Cookie', [
-      cookie('inbox_share_csrf', '', 0, `/s/${token}`),
-      cookie('inbox_share_grant', grant.token, grant.expiresAt - Date.now(), `/s/${token}`),
-    ]);
-    redirect(response, `/s/${encodeURIComponent(token)}`);
   }
 
   async function handleShareDownload(request, response, token, fileId) {
@@ -558,10 +597,25 @@ export async function createApplication(config) {
       return;
     }
     if (request.method === 'GET') {
-      if (!inbox.consumeShareDownload(share.id)) {
+      const range = typeof request.headers.range === 'string'
+        ? parseRange(request.headers.range, file.size) : null;
+      const unsatisfiable = Boolean(range?.unsatisfiable);
+      const continuation = Boolean(
+        range && !range.unsatisfiable && range.start > 0
+        && hasShareResumeGrant(request, share.id, fileId, now),
+      );
+      const countsAsDownload = !unsatisfiable && !continuation;
+      if (countsAsDownload && !inbox.consumeShareDownload(share.id)) {
         release();
         errorPage(response, 403, '下载次数已用完', '这个分享的下载次数已经达到上限。');
         return;
+      }
+      if (countsAsDownload && share.downloadLimit > 0) {
+        const resume = issueShareResumeGrant(share.id, fileId, now);
+        response.setHeader('Set-Cookie', cookie(
+          SHARE_RESUME_COOKIE, resume.value, resume.expiresAt - now,
+          `/s/${encodeURIComponent(token)}/file/${encodeURIComponent(fileId)}`,
+        ));
       }
     } else if (!inbox.shareDownloadAvailable(share.id)) {
       release();
@@ -811,6 +865,9 @@ export async function createApplication(config) {
         size,
         mime: typeof body.type === 'string' ? body.type : '',
         folderId: body.folderId ?? null,
+        sourceMtime: body.sourceMtime,
+        prefixSha256: body.prefixSha256,
+        prefixBytes: body.prefixBytes,
       });
       json(response, 201, upload);
       return;
@@ -970,7 +1027,7 @@ export async function createApplication(config) {
       if (method !== 'POST') throw methodNotAllowed();
       if (!originOK(request, config)) throw new HttpError(403, 'origin_rejected', '请求来源不被允许。');
       const session = currentSession(request, now);
-      if (!session) throw new HttpError(401, 'unauthorized', '请先使用 Passkey 登录。');
+      if (!session) throw new HttpError(401, 'unauthorized', '请先登录。');
       await handleLlmChat(request, response, session);
       return;
     }
@@ -978,7 +1035,7 @@ export async function createApplication(config) {
     if (url.pathname.startsWith('/api/')) {
       const session = currentSession(request, now);
       if (!session) {
-        json(response, 401, { error: { code: 'unauthorized', message: '请先使用 Passkey 登录。' } });
+        json(response, 401, { error: { code: 'unauthorized', message: '请先登录。' } });
         return;
       }
       await handleApi(request, response, url, session);

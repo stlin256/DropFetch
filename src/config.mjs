@@ -11,7 +11,7 @@ function required(env, name) {
   return value;
 }
 
-function secureOrigin(env, name) {
+function httpsUrl(env, name) {
   const raw = required(env, name);
   let url;
   try {
@@ -19,9 +19,15 @@ function secureOrigin(env, name) {
   } catch {
     throw new ConfigError(`${name} must be a URL`);
   }
-  if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash || url.pathname !== '/') {
-    throw new ConfigError(`${name} must be an HTTPS origin without a path`);
+  if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash) {
+    throw new ConfigError(`${name} must be an HTTPS URL without credentials, query, or fragment`);
   }
+  return url;
+}
+
+function secureOrigin(env, name) {
+  const url = httpsUrl(env, name);
+  if (url.pathname !== '/') throw new ConfigError(`${name} must be an HTTPS origin without a path`);
   return url;
 }
 
@@ -46,7 +52,7 @@ function privateIPv4(value) {
 
 export function configuration(env = process.env) {
   const publicUrl = secureOrigin(env, 'PUBLIC_URL');
-  const issuer = secureOrigin(env, 'OIDC_ISSUER');
+  const issuer = httpsUrl(env, 'OIDC_ISSUER');
   const host = (env.LISTEN_HOST || '127.0.0.1').trim();
   const loopback = ['127.0.0.1', '::1'].includes(host);
   if (!loopback && !privateIPv4(host)) throw new ConfigError('LISTEN_HOST must be loopback or a private IPv4 address');
