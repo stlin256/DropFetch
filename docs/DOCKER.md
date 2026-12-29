@@ -23,8 +23,9 @@ proxy on the same host can reach the application at `127.0.0.1:4193`.
 and smoke-tests it on pull requests and pushes to `main`; it never pushes. Build
 the image on the deployment host with the steps below.
 
-See the [README](../README.md) for the general requirements, configuration
-reference, and security model.
+For an overview of the product, see the [README](../README.md). For the
+general requirements, configuration reference, and security model, see the
+[usage guide](USAGE.md).
 
 ## Why host networking?
 
@@ -57,9 +58,9 @@ cannot connect to the host's `127.0.0.1`.
 ## 1. Prepare the host user and directories
 
 The container is designed to run as a non-root UID/GID. On the host, reuse a
-dedicated service user (the same idea as the systemd unit in the README) so
-that files it creates are owned by a known account. Skip the first command if
-the user already exists.
+dedicated service user (the same idea as the systemd unit in the
+[usage guide](USAGE.md#run-as-a-service)) so that files it creates are owned
+by a known account. Skip the first command if the user already exists.
 
 ```sh
 sudo useradd --system --user-group --home-dir /var/lib/dropfetch --shell /usr/sbin/nologin dropfetch
@@ -91,8 +92,9 @@ chmod 600 .env
 $EDITOR .env
 ```
 
-Set at least the OIDC and public URL values from the README. Keep these
-container-oriented paths and listener settings:
+Set at least the OIDC and public URL values from the
+[usage guide](USAGE.md#configure). Keep these container-oriented paths and
+listener settings:
 
 ```dotenv
 PUBLIC_URL=https://inbox.example.com
@@ -238,9 +240,10 @@ requirement applies to the whole path to the inbox.
 
 Do not add the agent user to the `docker` group. Membership in `docker` is
 equivalent to root on most installations. If the agent cannot join the service
-group, use the equivalent read-only ACL approach described in the README for
-`files/`, `INDEX.json`, and `README.txt`; do not grant it access to `.incoming/`
-or `.trash/`.
+group, use the equivalent read-only ACL approach described in the
+[usage guide](USAGE.md#give-the-agent-read-only-access) for `files/`,
+`INDEX.json`, and `README.txt`; do not grant it access to `.incoming/` or
+`.trash/`.
 
 ## Logs, restarts, and sessions
 
@@ -258,8 +261,9 @@ into the existing container. After changing `.env`, recreate the service with
 `docker compose up -d`. After changing the application or Dockerfile, rebuild
 and recreate it (see Upgrading).
 
-The session administration CLI from the README can run inside the existing
-container. Start a fresh container first if it is not running:
+The session administration CLI in the
+[usage guide](USAGE.md#operations) can run inside the existing container. Start
+a fresh container first if it is not running:
 
 ```sh
 docker compose exec dropfetch node src/admin.mjs list

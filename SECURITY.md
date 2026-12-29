@@ -16,4 +16,4 @@ download-limit bypasses.
 
 Out of scope: findings that require an already compromised host or agent
 account, misconfiguration of the OIDC provider or reverse proxy, and missing
-malware scanning or encryption at rest (see the security model in the README).
+malware scanning or encryption at rest (see the [security model](docs/USAGE.md#security-model)).

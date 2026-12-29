@@ -22,7 +22,7 @@ DropFetch 可以在 Linux 宿主机上以非特权容器运行。随附的
 [容器工作流](../.github/workflows/container.yml) 只在 Pull Request 和推送到
 `main` 时构建镜像并做冒烟测试，从不推送镜像。请按下面的步骤在部署宿主机上本地构建镜像。
 
-通用要求、配置参考和安全模型见 [README](../README.md)（[简体中文](../README.zh-CN.md)）。
+产品概览见 [README](../README.md)（[简体中文](../README.zh-CN.md)）；通用要求、配置参考和安全模型见[使用文档](USAGE.zh-CN.md)。
 
 ## 为什么使用 host 网络？
 
@@ -52,7 +52,7 @@ TLS 反向代理，且 `PUBLIC_URL` 必须与浏览器访问的主机名一致�
 
 ## 1. 准备宿主机用户和目录
 
-容器设计为非 root UID/GID 运行。在宿主机上复用专用的服务用户（与 README 中
+容器设计为非 root UID/GID 运行。在宿主机上复用专用的服务用户（与[使用文档](USAGE.zh-CN.md#作为服务运行)中
 systemd 单元的思路相同），这样容器创建的文件归属于一个已知账户。
 如果用户已存在，跳过第一条命令。
 
@@ -83,7 +83,7 @@ chmod 600 .env
 $EDITOR .env
 ```
 
-至少设置 README 中的 OIDC 与公网 URL 值。保留以下面向容器的路径和监听设置：
+至少设置[使用文档](USAGE.zh-CN.md#配置)中的 OIDC 与公网 URL 值。保留以下面向容器的路径和监听设置：
 
 ```dotenv
 PUBLIC_URL=https://inbox.example.com
@@ -215,7 +215,7 @@ Agent 需要读取 `data/inbox/files/` 和 `data/inbox/INDEX.json`；
 整条通往投递目录的路径都需要父目录穿越权限。
 
 不要把 Agent 用户加入 `docker` 组。在大多数安装中，属于 `docker` 组相当于 root 权限。
-如果 Agent 无法加入服务组，请按 README 所述，为 `files/`、`INDEX.json` 和
+如果 Agent 无法加入服务组，请按[使用文档](USAGE.zh-CN.md#给-agent-只读权限)所述，为 `files/`、`INDEX.json` 和
 `README.txt` 配置等价的只读 ACL；不要授予它 `.incoming/` 或 `.trash/` 的访问权限。
 
 ## 日志、重启与会话
@@ -232,7 +232,7 @@ docker compose restart dropfetch
 修改 `.env` 后，用 `docker compose up -d` 重建服务。修改应用或 Dockerfile 后，
 请重新构建并重建容器（见“升级”）。
 
-README 中的会话管理 CLI 可以在现有容器内运行。如果容器未运行，先启动容器：
+[使用文档](USAGE.zh-CN.md#运维)中的会话管理 CLI 可以在现有容器内运行。如果容器未运行，先启动容器：
 
 ```sh
 docker compose exec dropfetch node src/admin.mjs list
