@@ -1,0 +1,28 @@
+{
+  "name": "dropfetch",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "A passkey-protected, self-hosted file inbox for AI agents",
+  "license": "MIT",
+  "author": "stlin256",
+  "homepage": "https://github.com/stlin256/DropFetch",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/stlin256/DropFetch.git"
+  },
+  "bugs": {
+    "url": "https://github.com/stlin256/DropFetch/issues"
+  },
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "start": "node --env-file-if-exists=.env src/server.mjs",
+    "test": "node --test",
+    "sessions": "node --env-file=/etc/dropfetch/dropfetch.env src/admin.mjs"
+  },
+  "dependencies": {
+    "openid-client": "6.9.1"
+  }
+}

@@ -1,0 +1,43 @@
+[Unit]
+Description=DropFetch - passkey-protected file inbox for AI agents
+Documentation=file:///opt/dropfetch/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=dropfetch
+Group=dropfetch
+WorkingDirectory=/opt/dropfetch
+EnvironmentFile=/etc/dropfetch/dropfetch.env
+ExecStart=/usr/bin/node /opt/dropfetch/src/server.mjs
+Restart=on-failure
+RestartSec=5
+StateDirectory=dropfetch
+StateDirectoryMode=0700
+UMask=0027
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectProc=invisible
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+RestrictRealtime=true
+LockPersonality=true
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+ReadWritePaths=/srv/dropfetch
+MemoryMax=768M
+TasksMax=64
+LimitNOFILE=4096
+
+[Install]
+WantedBy=multi-user.target

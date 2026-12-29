@@ -1,0 +1,5 @@
+# Replace inbox.example.com with the hostname in PUBLIC_URL.
+# Caddy obtains and renews the certificate automatically.
+inbox.example.com {
+    reverse_proxy 127.0.0.1:4193
+}

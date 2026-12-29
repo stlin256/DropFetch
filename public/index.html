@@ -1,0 +1,286 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <meta name="theme-color" content="#f5f6f8">
+  <meta name="robots" content="noindex,nofollow">
+  <title>DropFetch</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="stylesheet" href="/assets/app.css">
+</head>
+<body class="app-page">
+  <a class="skip-link" href="#entry-list">跳到文件列表</a>
+
+  <header class="app-header">
+    <a class="brand" href="/" aria-label="DropFetch 首页">
+      <span class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 32 32" fill="none">
+          <rect width="32" height="32" rx="7" fill="#1677ff"/>
+          <path d="M9 12.5A1.5 1.5 0 0 1 10.5 11h4l2 2h5A1.5 1.5 0 0 1 23 14.5v7A1.5 1.5 0 0 1 21.5 23h-11A1.5 1.5 0 0 1 9 21.5v-9Z" fill="#fff"/>
+        </svg>
+      </span>
+      <span class="brand-name">DropFetch</span>
+    </a>
+    <div class="account">
+      <button class="text-button mode-toggle" id="llm-transport-toggle" type="button" aria-pressed="false"
+        aria-label="切换 LLM 流式传输"
+        title="将分块封装为 chat completions 形式的 JSON/SSE；不改变域名/SNI，可能降速">
+        <span class="mode-label-full">LLM 流式</span><span class="mode-label-short">LLM</span>
+      </button>
+      <span class="user-chip">
+        <span class="user-avatar" id="user-avatar" aria-hidden="true">O</span>
+        <span class="user-name" id="user-name">读取中…</span>
+      </span>
+      <button class="text-button" id="logout-button" type="button">退出</button>
+    </div>
+  </header>
+
+  <main class="cloud-shell">
+    <div class="banner" id="page-banner" role="alert" hidden></div>
+
+    <div class="cloud-layout">
+      <aside class="cloud-sidebar" aria-label="文件导航">
+        <nav class="cloud-nav" id="browser-nav" aria-label="内容视图">
+          <button class="nav-item is-active" id="nav-files" type="button" data-view="files">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+              <path d="M3.5 6.5A1.5 1.5 0 0 1 5 5h4l2 2h8a1.5 1.5 0 0 1 1.5 1.5v9A1.5 1.5 0 0 1 19 19H5a1.5 1.5 0 0 1-1.5-1.5v-11Z" stroke-linejoin="round"/>
+            </svg>
+            <span class="nav-label">我的文件</span>
+          </button>
+          <button class="nav-item" id="nav-trash" type="button" data-view="trash">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+              <path d="M4.5 7h15M9.5 7V4.8h5V7m-7.8 0 .8 11.1a1.4 1.4 0 0 0 1.4 1.3h6.2a1.4 1.4 0 0 0 1.4-1.3L17.3 7M10 11v4.5M14 11v4.5" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+            <span class="nav-label">回收站</span>
+            <span class="nav-count" id="trash-count">0</span>
+          </button>
+          <button class="nav-item" id="nav-shares" type="button" data-view="shares">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+              <circle cx="6" cy="12" r="2"/>
+              <circle cx="18" cy="6" r="2"/>
+              <circle cx="18" cy="18" r="2"/>
+              <path d="m7.8 11.2 8.4-4.4M7.8 12.8l8.4 4.4" stroke-linecap="round"/>
+            </svg>
+            <span class="nav-label">分享管理</span>
+            <span class="nav-count" id="share-count">0</span>
+          </button>
+        </nav>
+
+        <section class="folder-panel" aria-labelledby="folder-tree-heading">
+          <h2 class="folder-panel-title" id="folder-tree-heading">文件夹</h2>
+          <nav class="folder-tree" id="folder-tree" aria-label="文件夹树"></nav>
+        </section>
+
+        <div class="quota-panel" aria-label="存储空间使用情况">
+          <div class="quota-head">
+            <span>存储空间</span>
+            <strong id="storage-label">—</strong>
+          </div>
+          <progress id="storage-meter" value="0" max="1"></progress>
+          <p class="quota-note" id="storage-note">正在读取存储信息…</p>
+        </div>
+      </aside>
+
+      <section class="cloud-main">
+        <section id="files-view">
+          <header class="cloud-topbar">
+            <nav class="breadcrumbs" id="breadcrumbs" aria-label="当前位置"></nav>
+            <div class="cloud-actions">
+              <button class="button primary" id="dropzone" type="button" aria-describedby="drop-fine" disabled>
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
+                  <path d="M12 16V4m0 0L7.5 8.5M12 4l4.5 4.5M5 20h14" stroke-linecap="round" stroke-linejoin="round"/>
+                </svg>
+                <span>上传文件</span>
+              </button>
+              <input id="file-input" type="file" multiple hidden>
+              <button class="button" id="create-folder-button" type="button">新建文件夹</button>
+              <button class="button" id="share-current-folder-button" type="button" hidden>分享文件夹</button>
+              <button class="button" id="refresh-button" type="button">刷新</button>
+            </div>
+            <span class="visually-hidden" id="upload-target">我的文件</span>
+            <span class="visually-hidden" id="drop-fine"></span>
+          </header>
+
+          <section class="panel pending-panel" id="pending-panel" hidden aria-labelledby="pending-heading">
+            <header class="panel-header">
+              <h2 id="pending-heading">上次没传完</h2>
+              <span class="count-badge" id="pending-count">0</span>
+            </header>
+            <p class="panel-subtitle">重新选择同一个文件，就能从断点继续。</p>
+            <ul class="pending-list" id="pending-list"></ul>
+          </section>
+
+          <section class="panel uploads-panel" id="uploads-panel" hidden aria-labelledby="uploads-heading">
+            <header class="panel-header">
+              <h2 id="uploads-heading">上传队列</h2>
+              <span class="count-badge" id="upload-count">0</span>
+            </header>
+            <ul class="task-list" id="uploads-list"></ul>
+          </section>
+
+          <section class="cloud-list-panel" aria-labelledby="folder-heading">
+            <header class="cloud-list-head">
+              <h2 id="folder-heading">
+                <span id="folder-heading-name">我的文件</span>
+                <span class="count" id="entry-count">0</span>
+              </h2>
+              <p id="folder-subtitle">正在读取当前文件夹…</p>
+            </header>
+            <div class="file-table-head" aria-hidden="true">
+              <span>名称</span><span>大小</span><span>修改时间</span><span>操作</span>
+            </div>
+            <div class="empty-state" id="folder-empty" hidden>
+              <p>这个文件夹是空的。</p>
+            </div>
+            <ul class="file-list" id="entry-list"></ul>
+            <p class="file-limit-note" id="entry-note" hidden></p>
+          </section>
+        </section>
+
+        <section id="trash-view" hidden>
+          <header class="cloud-topbar">
+            <h1 class="view-title">回收站</h1>
+            <div class="cloud-actions">
+              <button class="button" id="empty-trash-button" type="button" disabled>清空回收站</button>
+            </div>
+          </header>
+          <section class="cloud-list-panel" aria-label="回收站内容">
+            <p class="cloud-list-summary" id="trash-summary">正在读取回收站…</p>
+            <div class="file-table-head" aria-hidden="true">
+              <span>名称</span><span>大小</span><span>删除时间</span><span>操作</span>
+            </div>
+            <p class="empty-state" id="trash-empty">回收站是空的。</p>
+            <ul class="file-list" id="trash-list" hidden></ul>
+            <p class="file-limit-note" id="trash-note" hidden></p>
+          </section>
+        </section>
+
+        <section id="shares-view" hidden>
+          <header class="cloud-topbar">
+            <h1 class="view-title">分享管理</h1>
+            <div class="cloud-actions">
+              <button class="button" id="shares-refresh-button" type="button">刷新</button>
+            </div>
+          </header>
+          <section class="cloud-list-panel" aria-label="分享列表">
+            <p class="cloud-list-summary" id="shares-summary">正在读取分享…</p>
+            <div class="file-table-head share-table-head" aria-hidden="true">
+              <span>分享内容</span><span>有效期</span><span>访问设置</span><span>操作</span>
+            </div>
+            <p class="empty-state" id="shares-empty">还没有分享。</p>
+            <ul class="file-list" id="share-list" hidden></ul>
+            <p class="file-limit-note" id="shares-note">为了安全，分享链接只在创建时显示一次；遗失后可以撤销并重新创建。</p>
+          </section>
+        </section>
+
+        <noscript><p class="noscript-note">DropFetch 界面需要启用 JavaScript 才能上传和管理文件。</p></noscript>
+      </section>
+    </div>
+  </main>
+
+  <footer class="app-footer">
+    <span>DropFetch · 仅限授权账户</span>
+    <span>HTTPS · Passkey via Pocket ID</span>
+  </footer>
+
+  <dialog class="confirm-dialog" id="confirm-dialog" aria-labelledby="confirm-title">
+    <div class="dialog-body">
+      <h2 id="confirm-title">确认操作？</h2>
+      <p id="confirm-text"></p>
+      <div class="dialog-actions">
+        <button class="ghost-button" id="confirm-cancel" type="button">取消</button>
+        <button class="button danger" id="confirm-delete" type="button">确认</button>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog class="confirm-dialog form-dialog" id="edit-dialog" aria-labelledby="edit-title">
+    <div class="dialog-body">
+      <h2 id="edit-title">编辑</h2>
+      <form id="edit-form" novalidate>
+        <label class="field-label" for="edit-name">名称
+          <input class="field-input" id="edit-name" name="name" type="text" maxlength="180" autocomplete="off" required>
+        </label>
+        <label class="field-label" id="edit-destination-wrap" for="edit-destination">所在文件夹
+          <select class="field-input" id="edit-destination" name="destination"></select>
+        </label>
+        <p class="form-error" id="edit-error" role="alert" hidden></p>
+        <div class="dialog-actions">
+          <button class="ghost-button" id="edit-cancel" type="button">取消</button>
+          <button class="button primary" id="edit-save" type="submit">保存</button>
+        </div>
+      </form>
+    </div>
+  </dialog>
+
+  <dialog class="confirm-dialog form-dialog share-dialog" id="share-dialog" aria-labelledby="share-title">
+    <div class="dialog-body">
+      <h2 id="share-title">分享</h2>
+      <p class="share-target" id="share-target"></p>
+      <form id="share-form" novalidate>
+        <p class="form-warning" id="share-folder-warning" hidden>文件夹分享是实时的：之后移入该文件夹的文件也会对这个链接可见，直到分享过期或被撤销。</p>
+        <label class="checkbox-label" for="share-password-enabled">
+          <input type="checkbox" id="share-password-enabled" checked>
+          <span>开启提取密码</span>
+        </label>
+        <div class="share-password-fields" id="share-password-fields">
+          <label class="field-label" for="share-password">提取密码（4–128 个字符）
+            <input class="field-input" id="share-password" name="password" type="password" autocomplete="new-password" minlength="4" maxlength="128" required>
+          </label>
+          <label class="field-label" for="share-password-confirm">再输入一次密码
+            <input class="field-input" id="share-password-confirm" name="passwordConfirm" type="password" autocomplete="new-password" minlength="4" maxlength="128" required>
+          </label>
+        </div>
+        <div class="form-grid">
+          <label class="field-label" for="share-expiry">有效期
+            <select class="field-input" id="share-expiry" name="expiresInHours">
+              <option value="1">1 小时</option>
+              <option value="6">6 小时</option>
+              <option value="24" selected>24 小时</option>
+              <option value="168">7 天</option>
+              <option value="720">30 天</option>
+              <option value="2160">90 天</option>
+            </select>
+          </label>
+          <label class="field-label" for="share-rate">下载限速
+            <select class="field-input" id="share-rate" name="rateLimitKib">
+              <option value="0" selected>不限速</option>
+              <option value="128">128 KiB/s</option>
+              <option value="256">256 KiB/s</option>
+              <option value="512">512 KiB/s</option>
+              <option value="1024">1 MiB/s</option>
+              <option value="4096">4 MiB/s</option>
+            </select>
+          </label>
+        </div>
+        <label class="field-label" for="share-download-limit">下载次数上限
+          <input class="field-input" id="share-download-limit" name="downloadLimit" type="number" min="0" max="100000" step="1" value="0" inputmode="numeric">
+        </label>
+        <p class="form-hint">0 表示不限次数；每下载一个文件计 1 次。</p>
+        <p class="form-error" id="share-error" role="alert" hidden></p>
+        <div class="dialog-actions">
+          <button class="ghost-button" id="share-cancel" type="button">取消</button>
+          <button class="button primary" id="share-submit" type="submit">创建分享</button>
+        </div>
+      </form>
+      <div id="share-result" hidden>
+        <p class="share-result-title">分享已创建，链接只显示一次。</p>
+        <label class="field-label" for="share-link">分享链接
+          <input class="field-input" id="share-link" type="text" readonly autocomplete="off">
+        </label>
+        <p class="form-hint">接收者打开链接后需要输入你刚设置的提取密码。有效期至 <span id="share-result-expiry"></span>。</p>
+        <div class="dialog-actions">
+          <button class="ghost-button" id="share-copy" type="button">复制链接</button>
+          <button class="button primary" id="share-done" type="button">完成</button>
+        </div>
+      </div>
+    </div>
+  </dialog>
+
+  <div class="toast-region" id="toast-region" role="status" aria-live="polite"></div>
+  <script src="/assets/app.js" defer></script>
+</body>
+</html>
